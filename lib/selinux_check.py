@@ -5,13 +5,15 @@ Runs before repacking images:
 1. Collects split SELinux CIL files across system/system_ext/product/vendor/odm
    matching vendor/etc/selinux/plat_sepolicy_vers.txt.
 2. Deduplicates conflicting `(typeattribute <name>)`, `(type <name>)`, and
-   `(typealias <name>)` declarations across split CIL files (e.g.
-   `system_and_vendor_property_type`, `vendor_sysfs_battery_supply`), keeping
-   the first declaration and preserving all `(typeattributeset ...)` and rules.
-3. Reconciles all 5 *_property_contexts files (removes duplicates and unknown
+   `(typealias <name>)` declarations across split CIL files, keeping the first
+   declaration and preserving all `(typeattributeset ...)` and rules.
+3. Deduplicates conflicting `(genfscon ...)` and `(fsuse ...)` rules across
+   split CIL files (priority: plat > vendor/odm > system_ext/product), preventing
+   `Problems processing genfscon rules / Post process failed` in secilc.
+4. Reconciles all 5 *_property_contexts files (removes duplicates and unknown
    SELinux types, retaining vendor/odm hardware routes over donor entries).
-4. Compiles the combined CIL policy with `secilc` to verify zero AST/compile
-   errors before repacking and uploading images.
+5. Compiles the combined CIL policy with `secilc` to verify zero errors before
+   repacking and uploading images.
 """
 
 import glob
@@ -33,7 +35,16 @@ PROP_CTX_FILES = (
 
 TYPE_DECL_RE = re.compile(r"\(\s*(?:type|typealias)\s+([A-Za-z0-9_.-]+)\s*\)")
 SINGLE_DECL_LINE_RE = re.compile(
-    r"^\s*\(\s*(typeattribute|type|typealias|roletype_dummy_unused)\s+([A-Za-z0-9_.-]+)\s*\)\s*$"
+    r"^\s*\(\s*(typeattribute|type|typealias)\s+([A-Za-z0-9_.-]+)\s*\)\s*$"
+)
+# Matches:
+#   (genfscon sysfs "/devices/..." (u object_r ...))
+#   (genfscon proc "/foo" -f (u object_r ...))
+GENFSCON_LINE_RE = re.compile(
+    r'^\s*\(\s*genfscon\s+([^\s()]+)\s+("[^"]*"|[^\s()]+)(?:\s+(-[a-zA-Z]))?\s+\('
+)
+FSUSE_LINE_RE = re.compile(
+    r'^\s*\(\s*fsuse\s+([^\s()]+)\s+("[^"]*"|[^\s()]+)\s+\('
 )
 GENFS_VER_RE = re.compile(r"plat_sepolicy_genfs_(\d+)\.cil$")
 AT_LINE_RE = re.compile(r"at\s+(/[^:\s]+):(\d+)")
@@ -51,8 +62,6 @@ def collect_cil_files(work):
             vers = f.read().strip()
     log(f"[SELINUX] vendor plat_sepolicy_vers = {vers or '<missing>'}")
 
-    # Load order matches Android init LoadSplitPolicy:
-    # plat -> plat mappings -> system_ext -> system_ext mappings -> product -> product mappings -> vendor -> odm
     candidates = [
         "system/system/etc/selinux/plat_sepolicy.cil",
     ]
@@ -85,7 +94,6 @@ def collect_cil_files(work):
         if os.path.isfile(full):
             cils.append(full)
 
-    # Match Android LoadSplitPolicy: only include plat_sepolicy_genfs_<v>.cil where v <= vendor vers
     vers_int = int(vers) if vers.isdigit() else None
     for extra in sorted(glob.glob(os.path.join(work, "system/system/etc/selinux/plat_sepolicy_genfs_*.cil"))):
         m = GENFS_VER_RE.search(os.path.basename(extra))
@@ -108,12 +116,8 @@ def collect_cil_files(work):
 
 
 def deduplicate_cil_declarations(work, cils):
-    """Remove duplicate `(typeattribute X)`, `(type X)`, `(typealias X)` across split CILs.
-
-    Note: In CIL, type, typeattribute, and typealias share the same symbol namespace,
-    so a symbol declared once as any of these cannot be re-declared in another CIL file.
-    """
-    seen = {}  # symbol_name -> (kind, rel_path:line)
+    """Remove duplicate `(typeattribute X)`, `(type X)`, `(typealias X)` across split CILs."""
+    seen = {}
     counts = {"typeattribute": 0, "type": 0, "typealias": 0}
     sample_logs = 0
 
@@ -132,7 +136,7 @@ def deduplicate_cil_declarations(work, cils):
                     prev_kind, prev_loc = seen[sym]
                     counts[kind] = counts.get(kind, 0) + 1
                     changed = True
-                    if sample_logs < 30:
+                    if sample_logs < 20:
                         log(
                             f"[SELINUX] REMOVED duplicate {kind} '{sym}' in {rel}:{idx} "
                             f"(already declared as {prev_kind} in {prev_loc})"
@@ -152,6 +156,86 @@ def deduplicate_cil_declarations(work, cils):
         f"{counts['typealias']} typealiases removed"
     )
     return counts
+
+
+def _genfs_priority(rel):
+    norm = rel.replace("\\", "/")
+    if norm.startswith("system/"):
+        return 0
+    if norm.startswith("vendor/") or norm.startswith("odm/"):
+        return 1
+    if norm.startswith("system_ext/"):
+        return 2
+    if norm.startswith("product/"):
+        return 3
+    return 4
+
+
+def deduplicate_genfscon_and_fsuse(work, cils):
+    """Deduplicate `(genfscon ...)` and `(fsuse ...)` across split CILs.
+
+    Priority: system (plat) > vendor/odm (OnePlus hardware) > system_ext/product (donor).
+    """
+    ordered = sorted(cils, key=lambda p: _genfs_priority(os.path.relpath(p, work)))
+    seen_genfs = {}  # (fstype, path, filetype) -> rel:line
+    seen_fsuse = {}  # (behavior, fstype) -> rel:line
+    genfs_removed = 0
+    fsuse_removed = 0
+    sample_logs = 0
+
+    for path in ordered:
+        rel = os.path.relpath(path, work)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+
+        new_lines = []
+        changed = False
+        for idx, line in enumerate(lines, 1):
+            gm = GENFSCON_LINE_RE.match(line)
+            if gm:
+                fstype = gm.group(1)
+                gpath = gm.group(2).strip('"')
+                ftype = gm.group(3) or ""
+                key = (fstype, gpath, ftype)
+                if key in seen_genfs:
+                    genfs_removed += 1
+                    changed = True
+                    if sample_logs < 30:
+                        log(
+                            f"[SELINUX] REMOVED duplicate genfscon ({fstype} {gpath} {ftype}) "
+                            f"in {rel}:{idx} (kept {seen_genfs[key]})"
+                        )
+                        sample_logs += 1
+                    continue
+                seen_genfs[key] = f"{rel}:{idx}"
+                new_lines.append(line)
+                continue
+
+            fm = FSUSE_LINE_RE.match(line)
+            if fm:
+                key = (fm.group(1), fm.group(2).strip('"'))
+                if key in seen_fsuse:
+                    fsuse_removed += 1
+                    changed = True
+                    if sample_logs < 30:
+                        log(
+                            f"[SELINUX] REMOVED duplicate fsuse {key} "
+                            f"in {rel}:{idx} (kept {seen_fsuse[key]})"
+                        )
+                        sample_logs += 1
+                    continue
+                seen_fsuse[key] = f"{rel}:{idx}"
+                new_lines.append(line)
+                continue
+
+            new_lines.append(line)
+
+        if changed:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(new_lines) + "\n")
+
+    log(f"[SELINUX] genfscon/fsuse deduplication complete: {genfs_removed} genfscon, {fsuse_removed} fsuse removed")
+    return genfs_removed, fsuse_removed
 
 
 def extract_known_types(cils):
@@ -183,7 +267,7 @@ def parse_prop_line(line):
 
 
 def reconcile_property_contexts(work, known_types):
-    seen = {}  # (prop, kind) -> (part, line_no, ctx)
+    seen = {}
     total_dup = 0
     total_unknown = 0
 
@@ -263,7 +347,7 @@ def compile_with_secilc(cils):
     with tempfile.NamedTemporaryFile(prefix="port_sepolicy_", delete=False) as tf:
         out_bin = tf.name
     try:
-        cmd = [secilc, "-M", "true", "-G", "-N", "-o", out_bin, "-f", "/dev/null"] + cils
+        cmd = [secilc, "-M", "true", "-G", "-N", "-v", "-o", out_bin, "-f", "/dev/null"] + cils
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0:
             sz = os.path.getsize(out_bin) if os.path.exists(out_bin) else 0
@@ -288,6 +372,7 @@ def main(argv):
     work = argv[0]
     _, cils = collect_cil_files(work)
     deduplicate_cil_declarations(work, cils)
+    deduplicate_genfscon_and_fsuse(work, cils)
     known_types = extract_known_types(cils)
     reconcile_property_contexts(work, known_types)
     return compile_with_secilc(cils)
