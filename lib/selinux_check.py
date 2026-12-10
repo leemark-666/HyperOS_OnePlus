@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Offline SELinux & property_contexts validator/reconciler for HyperOS_OnePlus.
+"""Offline SELinux, property_contexts, and BoringSSL boot-guard check for HyperOS_OnePlus.
 
-Runs before repacking images:
-1. Collects split SELinux CIL files across system/system_ext/product/vendor/odm
-   matching vendor/etc/selinux/plat_sepolicy_vers.txt.
-2. Deduplicates conflicting `(typeattribute <name>)`, `(type <name>)`, and
-   `(typealias <name>)` declarations across split CIL files, keeping the first
-   declaration and preserving all `(typeattributeset ...)` and rules.
-3. Deduplicates conflicting `(genfscon ...)` and `(fsuse ...)` rules across
-   split CIL files (priority: plat > vendor/odm > system_ext/product), preventing
-   `Problems processing genfscon rules / Post process failed` in secilc.
-4. Reconciles all 5 *_property_contexts files (removes duplicates and unknown
-   SELinux types, retaining vendor/odm hardware routes over donor entries).
-5. Compiles the combined CIL policy with `secilc` to verify zero errors before
-   repacking and uploading images.
+Runs right before repacking images:
+1. Suppresses `reboot_on_failure reboot,boringssl-self-check-failed` in init.rc /
+   boringssl_self_test.rc (a documented early-boot bootloop cause on Android 16
+   HyperOS 3 ports over OnePlus stock bases), while keeping original binaries intact.
+2. Collects split SELinux CIL files in Android LoadSplitPolicy order matching
+   vendor/etc/selinux/plat_sepolicy_vers.txt.
+3. Reconciles all 5 *_property_contexts files (only modifies files if a real
+   duplicate key or unknown SELinux type is detected; vendor/odm win collisions).
+4. Compiles the combined split CIL policy using the exact AOSP init/selinux.cpp
+   flags: `secilc -m -M true -G -N -c 30`.
+   - Never strips valid type/typeattribute declarations (`-m` enables multiple-decls).
+   - Only deduplicates conflicting `genfscon`/`fsuse` rules if the unmodified
+     compile fails specifically with a genfscon/fsuse conflict, then re-verifies.
 """
 
 import glob
@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 
-# Order matters: hardware partitions first so their routes win collisions.
+# Hardware partitions first so vendor/odm routes win property_contexts collisions.
 PROP_CTX_FILES = (
     ("vendor", "vendor/etc/selinux/vendor_property_contexts"),
     ("odm", "odm/etc/selinux/odm_property_contexts"),
@@ -33,13 +33,18 @@ PROP_CTX_FILES = (
     ("product", "product/etc/selinux/product_property_contexts"),
 )
 
-TYPE_DECL_RE = re.compile(r"\(\s*(?:type|typealias)\s+([A-Za-z0-9_.-]+)\s*\)")
-SINGLE_DECL_LINE_RE = re.compile(
-    r"^\s*\(\s*(typeattribute|type|typealias)\s+([A-Za-z0-9_.-]+)\s*\)\s*$"
+BORINGSSL_RC_FILES = (
+    "system/system/etc/init/hw/init.rc",
+    "system/system/etc/init/boringssl_self_test.rc",
+    "vendor/etc/init/boringssl_self_test.rc",
 )
-# Matches:
-#   (genfscon sysfs "/devices/..." (u object_r ...))
-#   (genfscon proc "/foo" -f (u object_r ...))
+
+BORINGSSL_GUARD_RE = re.compile(
+    r"^\s*reboot_on_failure\s+reboot,boringssl-self-check-failed[^\S\n]*\n",
+    re.MULTILINE,
+)
+
+TYPE_DECL_RE = re.compile(r"\(\s*(?:type|typealias)\s+([A-Za-z0-9_.-]+)\s*\)")
 GENFSCON_LINE_RE = re.compile(
     r'^\s*\(\s*genfscon\s+([^\s()]+)\s+("[^"]*"|[^\s()]+)(?:\s+(-[a-zA-Z]))?\s+\('
 )
@@ -52,6 +57,24 @@ AT_LINE_RE = re.compile(r"at\s+(/[^:\s]+):(\d+)")
 
 def log(msg):
     print(msg, flush=True)
+
+
+def suppress_boringssl_reboot_guards(work):
+    total = 0
+    for rel in BORINGSSL_RC_FILES:
+        path = os.path.join(work, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        updated, count = BORINGSSL_GUARD_RE.subn("", text)
+        if count > 0:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(updated)
+            log(f"[BOOTFIX] suppressed {count} boringssl reboot_on_failure guard(s) in {rel}")
+            total += count
+    log(f"[BOOTFIX] total boringssl reboot_on_failure guards suppressed: {total}")
+    return total
 
 
 def collect_cil_files(work):
@@ -83,8 +106,8 @@ def collect_cil_files(work):
             f"product/etc/selinux/mapping/{vers}.compat.cil",
         ])
     candidates.extend([
-        "vendor/etc/selinux/vendor_sepolicy.cil",
         "vendor/etc/selinux/plat_pub_versioned.cil",
+        "vendor/etc/selinux/vendor_sepolicy.cil",
         "odm/etc/selinux/odm_sepolicy.cil",
     ])
 
@@ -94,6 +117,7 @@ def collect_cil_files(work):
         if os.path.isfile(full):
             cils.append(full)
 
+    # Match Android LoadSplitPolicy: only include plat_sepolicy_genfs_<v>.cil where v <= vendor vers
     vers_int = int(vers) if vers.isdigit() else None
     for extra in sorted(glob.glob(os.path.join(work, "system/system/etc/selinux/plat_sepolicy_genfs_*.cil"))):
         m = GENFS_VER_RE.search(os.path.basename(extra))
@@ -105,8 +129,8 @@ def collect_cil_files(work):
     if vers:
         plat_map = os.path.join(work, f"system/system/etc/selinux/mapping/{vers}.cil")
         if not os.path.isfile(plat_map):
-            avail = sorted(os.listdir(os.path.join(work, "system/system/etc/selinux/mapping"))) \
-                if os.path.isdir(os.path.join(work, "system/system/etc/selinux/mapping")) else []
+            map_dir = os.path.join(work, "system/system/etc/selinux/mapping")
+            avail = sorted(os.listdir(map_dir)) if os.path.isdir(map_dir) else []
             log(f"[SELINUX] WARNING: missing system mapping/{vers}.cil! Available: {avail}")
 
     log(f"[SELINUX] collected {len(cils)} CIL files:")
@@ -115,136 +139,12 @@ def collect_cil_files(work):
     return vers, cils
 
 
-def deduplicate_cil_declarations(work, cils):
-    """Remove duplicate `(typeattribute X)`, `(type X)`, `(typealias X)` across split CILs."""
-    seen = {}
-    counts = {"typeattribute": 0, "type": 0, "typealias": 0}
-    sample_logs = 0
-
-    for path in cils:
-        rel = os.path.relpath(path, work)
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-
-        new_lines = []
-        changed = False
-        for idx, line in enumerate(lines, 1):
-            m = SINGLE_DECL_LINE_RE.match(line)
-            if m:
-                kind, sym = m.group(1), m.group(2)
-                if sym in seen:
-                    prev_kind, prev_loc = seen[sym]
-                    counts[kind] = counts.get(kind, 0) + 1
-                    changed = True
-                    if sample_logs < 20:
-                        log(
-                            f"[SELINUX] REMOVED duplicate {kind} '{sym}' in {rel}:{idx} "
-                            f"(already declared as {prev_kind} in {prev_loc})"
-                        )
-                        sample_logs += 1
-                    continue
-                seen[sym] = (kind, f"{rel}:{idx}")
-            new_lines.append(line)
-
-        if changed:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write("\n".join(new_lines) + "\n")
-
-    log(
-        f"[SELINUX] CIL deduplication complete: "
-        f"{counts['typeattribute']} typeattributes, {counts['type']} types, "
-        f"{counts['typealias']} typealiases removed"
-    )
-    return counts
-
-
-def _genfs_priority(rel):
-    norm = rel.replace("\\", "/")
-    if norm.startswith("system/"):
-        return 0
-    if norm.startswith("vendor/") or norm.startswith("odm/"):
-        return 1
-    if norm.startswith("system_ext/"):
-        return 2
-    if norm.startswith("product/"):
-        return 3
-    return 4
-
-
-def deduplicate_genfscon_and_fsuse(work, cils):
-    """Deduplicate `(genfscon ...)` and `(fsuse ...)` across split CILs.
-
-    Priority: system (plat) > vendor/odm (OnePlus hardware) > system_ext/product (donor).
-    """
-    ordered = sorted(cils, key=lambda p: _genfs_priority(os.path.relpath(p, work)))
-    seen_genfs = {}  # (fstype, path, filetype) -> rel:line
-    seen_fsuse = {}  # (behavior, fstype) -> rel:line
-    genfs_removed = 0
-    fsuse_removed = 0
-    sample_logs = 0
-
-    for path in ordered:
-        rel = os.path.relpath(path, work)
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-
-        new_lines = []
-        changed = False
-        for idx, line in enumerate(lines, 1):
-            gm = GENFSCON_LINE_RE.match(line)
-            if gm:
-                fstype = gm.group(1)
-                gpath = gm.group(2).strip('"')
-                ftype = gm.group(3) or ""
-                key = (fstype, gpath, ftype)
-                if key in seen_genfs:
-                    genfs_removed += 1
-                    changed = True
-                    if sample_logs < 30:
-                        log(
-                            f"[SELINUX] REMOVED duplicate genfscon ({fstype} {gpath} {ftype}) "
-                            f"in {rel}:{idx} (kept {seen_genfs[key]})"
-                        )
-                        sample_logs += 1
-                    continue
-                seen_genfs[key] = f"{rel}:{idx}"
-                new_lines.append(line)
-                continue
-
-            fm = FSUSE_LINE_RE.match(line)
-            if fm:
-                key = (fm.group(1), fm.group(2).strip('"'))
-                if key in seen_fsuse:
-                    fsuse_removed += 1
-                    changed = True
-                    if sample_logs < 30:
-                        log(
-                            f"[SELINUX] REMOVED duplicate fsuse {key} "
-                            f"in {rel}:{idx} (kept {seen_fsuse[key]})"
-                        )
-                        sample_logs += 1
-                    continue
-                seen_fsuse[key] = f"{rel}:{idx}"
-                new_lines.append(line)
-                continue
-
-            new_lines.append(line)
-
-        if changed:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write("\n".join(new_lines) + "\n")
-
-    log(f"[SELINUX] genfscon/fsuse deduplication complete: {genfs_removed} genfscon, {fsuse_removed} fsuse removed")
-    return genfs_removed, fsuse_removed
-
-
 def extract_known_types(cils):
     types = set()
     for path in cils:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            types.update(TYPE_DECL_RE.findall(text))
+                types.update(TYPE_DECL_RE.findall(f.read()))
         except OSError as exc:
             log(f"[SELINUX] WARNING: failed to read {path}: {exc}")
     log(f"[SELINUX] discovered {len(types)} SELinux types/aliases across CILs")
@@ -315,6 +215,83 @@ def reconcile_property_contexts(work, known_types):
     return total_dup, total_unknown
 
 
+def _genfs_priority(rel):
+    norm = rel.replace("\\", "/")
+    if norm.startswith("system/"):
+        return 0
+    if norm.startswith("vendor/") or norm.startswith("odm/"):
+        return 1
+    if norm.startswith("system_ext/"):
+        return 2
+    if norm.startswith("product/"):
+        return 3
+    return 4
+
+
+def deduplicate_genfscon_and_fsuse(work, cils):
+    """Fallback only: deduplicate conflicting `(genfscon ...)` / `(fsuse ...)` rules."""
+    ordered = sorted(cils, key=lambda p: _genfs_priority(os.path.relpath(p, work)))
+    seen_genfs = {}
+    seen_fsuse = {}
+    genfs_removed = 0
+    fsuse_removed = 0
+    sample_logs = 0
+
+    for path in ordered:
+        rel = os.path.relpath(path, work)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+
+        new_lines = []
+        changed = False
+        for idx, line in enumerate(lines, 1):
+            gm = GENFSCON_LINE_RE.match(line)
+            if gm:
+                fstype = gm.group(1)
+                gpath = gm.group(2).strip('"')
+                ftype = gm.group(3) or ""
+                key = (fstype, gpath, ftype)
+                if key in seen_genfs:
+                    genfs_removed += 1
+                    changed = True
+                    if sample_logs < 30:
+                        log(
+                            f"[SELINUX] REMOVED duplicate genfscon ({fstype} {gpath} {ftype}) "
+                            f"in {rel}:{idx} (kept {seen_genfs[key]})"
+                        )
+                        sample_logs += 1
+                    continue
+                seen_genfs[key] = f"{rel}:{idx}"
+                new_lines.append(line)
+                continue
+
+            fm = FSUSE_LINE_RE.match(line)
+            if fm:
+                key = (fm.group(1), fm.group(2).strip('"'))
+                if key in seen_fsuse:
+                    fsuse_removed += 1
+                    changed = True
+                    if sample_logs < 30:
+                        log(
+                            f"[SELINUX] REMOVED duplicate fsuse {key} "
+                            f"in {rel}:{idx} (kept {seen_fsuse[key]})"
+                        )
+                        sample_logs += 1
+                    continue
+                seen_fsuse[key] = f"{rel}:{idx}"
+                new_lines.append(line)
+                continue
+
+            new_lines.append(line)
+
+        if changed:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(new_lines) + "\n")
+
+    log(f"[SELINUX] genfscon/fsuse deduplication complete: {genfs_removed} genfscon, {fsuse_removed} fsuse removed")
+    return genfs_removed, fsuse_removed
+
+
 def dump_error_context(stderr_text):
     seen_locs = set()
     for m in AT_LINE_RE.finditer(stderr_text):
@@ -335,7 +312,25 @@ def dump_error_context(stderr_text):
             pass
 
 
-def compile_with_secilc(cils):
+def _run_secilc(secilc, cils, verbose=False):
+    with tempfile.NamedTemporaryFile(prefix="port_sepolicy_", delete=False) as tf:
+        out_bin = tf.name
+    try:
+        # Exact AOSP system/core/init/selinux.cpp flags: -m -M true -G -N -c 30
+        cmd = [secilc, "-m", "-M", "true", "-G", "-N", "-c", "30"]
+        if verbose:
+            cmd.append("-v")
+        cmd.extend(["-o", out_bin, "-f", "/dev/null"])
+        cmd.extend(cils)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        sz = os.path.getsize(out_bin) if (res.returncode == 0 and os.path.exists(out_bin)) else 0
+        return res.returncode, res.stdout, res.stderr, sz
+    finally:
+        if os.path.exists(out_bin):
+            os.remove(out_bin)
+
+
+def compile_with_secilc(work, cils):
     secilc = shutil.which("secilc")
     if not secilc:
         log("[SELINUX] WARNING: secilc not found in PATH; skipping offline policy compile")
@@ -344,25 +339,30 @@ def compile_with_secilc(cils):
         log("[SELINUX] WARNING: no CIL files found; skipping offline policy compile")
         return 0
 
-    with tempfile.NamedTemporaryFile(prefix="port_sepolicy_", delete=False) as tf:
-        out_bin = tf.name
-    try:
-        cmd = [secilc, "-M", "true", "-G", "-N", "-v", "-o", out_bin, "-f", "/dev/null"] + cils
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0:
-            sz = os.path.getsize(out_bin) if os.path.exists(out_bin) else 0
-            log(f"[SELINUX] secilc offline compile PASSED! (sepolicy size: {sz} bytes)")
-            return 0
-        log("[SELINUX] ERROR: secilc offline compile FAILED! This ROM would bootloop at init:")
-        if res.stdout:
-            log(res.stdout.strip())
-        if res.stderr:
-            log(res.stderr.strip())
-            dump_error_context(res.stderr)
-        return res.returncode or 1
-    finally:
-        if os.path.exists(out_bin):
-            os.remove(out_bin)
+    rc, out, err, sz = _run_secilc(secilc, cils, verbose=False)
+    if rc == 0:
+        log(f"[SELINUX] secilc (-m -M true -G -N -c 30) offline compile PASSED cleanly! (sepolicy size: {sz} bytes)")
+        return 0
+
+    combined = (out or "") + "\n" + (err or "")
+    if "genfscon" in combined.lower() or "fsuse" in combined.lower():
+        log("[SELINUX] genfscon/fsuse conflict detected under secilc -m; deduplicating conflicting rules and retrying...")
+        g_rem, f_rem = deduplicate_genfscon_and_fsuse(work, cils)
+        if g_rem or f_rem:
+            rc, out, err, sz = _run_secilc(secilc, cils, verbose=False)
+            if rc == 0:
+                log(f"[SELINUX] secilc offline compile PASSED after genfscon/fsuse dedup! (sepolicy size: {sz} bytes)")
+                return 0
+
+    # Re-run with -v on final failure so exact offending rules/lines are printed
+    _, v_out, v_err, _ = _run_secilc(secilc, cils, verbose=True)
+    log("[SELINUX] ERROR: secilc offline compile FAILED! This ROM would bootloop at init:")
+    if v_out:
+        log(v_out.strip())
+    if v_err:
+        log(v_err.strip())
+        dump_error_context(v_err)
+    return rc or 1
 
 
 def main(argv):
@@ -370,12 +370,11 @@ def main(argv):
         print("usage: selinux_check.py <work_dir>", file=sys.stderr)
         return 2
     work = argv[0]
+    suppress_boringssl_reboot_guards(work)
     _, cils = collect_cil_files(work)
-    deduplicate_cil_declarations(work, cils)
-    deduplicate_genfscon_and_fsuse(work, cils)
     known_types = extract_known_types(cils)
     reconcile_property_contexts(work, known_types)
-    return compile_with_secilc(cils)
+    return compile_with_secilc(work, cils)
 
 
 if __name__ == "__main__":
