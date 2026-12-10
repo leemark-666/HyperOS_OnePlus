@@ -318,6 +318,10 @@ prop_set "$PROD_BP" "persist.miui.density_v2" "${DEV_density:-}"
 prop_set "$PROD_BP" "ro.sf.lcd_density" "${DEV_density:-}"
 prop_set "$ODM/build.prop" "ro.product.odm.marketname" "${DEV_marketname:-}"
 
+# Offline SELinux & property_contexts check/reconciliation
+log "== validating SELinux policy & property_contexts =="
+run "$PY" "$HERE/lib/selinux_check.py" "$WORK"
+
 # SELinux config synthesis (delegated to Python helper)
 log "== syncing SELinux config =="
 for part in "${PACK_PARTS[@]}"; do
