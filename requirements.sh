@@ -29,7 +29,7 @@ install_packages() {
             ;;
         *debian*|*ubuntu*|*mint*|*pop*)
             $SUDO apt-get update
-            $SUDO apt-get install -y python3 aria2 curl unzip zip tar
+            $SUDO apt-get install -y python3 aria2 curl unzip zip tar secilc
             ;;
         *fedora*|*rhel*|*centos*)
             $SUDO dnf install -y python3 aria2 curl unzip zip tar
