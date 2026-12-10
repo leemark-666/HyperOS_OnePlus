@@ -210,6 +210,7 @@ unpack_erofs "$IMG_system" "$WORK"
 unpack_erofs "$IMG_system_ext" "$WORK"
 unpack_erofs "$IMG_product" "$WORK"
 unpack_erofs "$IMG_mi_ext" "$WORK"
+[ "$KEEP_WORK" -eq 1 ] || rm -rf "$DL"
 MIEXT="$WORK/mi_ext"
 
 # 12-step assembly
@@ -275,12 +276,13 @@ fi
 
 # RES overlay
 log "[RES] overlaying RES files"
+rm -rf "$WORK/system_ext/priv-app/Provision"
 if [ -d "$RES" ]; then
     for part in "$RES"/*/; do
         [ -d "$part" ] || continue
         pname="$(basename "$part")"
         mkdir -p "$WORK/$pname"
-        cp -a "$part". "$WORK/$pname/"
+        cp -a --remove-destination "$part". "$WORK/$pname/"
     done
 fi
 
@@ -300,12 +302,12 @@ DDIR="$HERE/devices/$DEVICE"
 log "[DEVICE] ${DEV_name:-$DEVICE} ($DEVICE)"
 if [ -d "$DDIR/displayconfig" ]; then
     mkdir -p "$WORK/product/etc/displayconfig"
-    cp -a "$DDIR/displayconfig/." "$WORK/product/etc/displayconfig/"
+    cp -a --remove-destination "$DDIR/displayconfig/." "$WORK/product/etc/displayconfig/"
 fi
 DEVNAME="$(grep -m1 -E '^ro\.product\.(vendor\.)?device=' "$VENDOR/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
 if [ -f "$DDIR/device_features.xml" ] && [ -n "$DEVNAME" ]; then
     mkdir -p "$WORK/product/etc/device_features"
-    cp "$DDIR/device_features.xml" "$WORK/product/etc/device_features/$DEVNAME.xml"
+    cp --remove-destination "$DDIR/device_features.xml" "$WORK/product/etc/device_features/$DEVNAME.xml"
     log "    device_features -> $DEVNAME.xml"
 fi
 prop_set "$VENDOR/build.prop" "persist.vendor.sys.fp.fod.location.X_Y" "${DEV_fod_location:-}"
