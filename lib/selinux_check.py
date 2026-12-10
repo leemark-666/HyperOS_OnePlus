@@ -53,6 +53,7 @@ FSUSE_LINE_RE = re.compile(
 )
 GENFS_VER_RE = re.compile(r"plat_sepolicy_genfs_(\d+)\.cil$")
 AT_LINE_RE = re.compile(r"at\s+(/[^:\s]+):(\d+)")
+INVALID_POLICYCAP_RE = re.compile(r"Invalid policycap\s*\(([^)]+)\)")
 
 
 def log(msg):
@@ -330,6 +331,32 @@ def _run_secilc(secilc, cils, verbose=False):
             os.remove(out_bin)
 
 
+def _compile_with_policycap_fallback(secilc, cils, initial_combined):
+    """If host secilc (e.g. Ubuntu 24.04) doesn't know a newer Android 17+ policycap
+    like `functionfs_seclabel`, retry offline compile on temporary copies with only
+    those unknown `(policycap ...)` lines stripped — NEVER modifying the real ROM files.
+    """
+    caps = sorted(set(INVALID_POLICYCAP_RE.findall(initial_combined)))
+    if not caps:
+        return None
+    log(
+        f"[SELINUX] host secilc is older than donor policycap(s) {caps}; "
+        "re-validating on temporary CIL copies (ROM files remain untouched)..."
+    )
+    cap_res = [re.compile(rf"^\s*\(\s*policycap\s+{re.escape(c)}\s*\)\s*$") for c in caps]
+    with tempfile.TemporaryDirectory(prefix="port_cil_compat_") as tmpd:
+        tmp_cils = []
+        for idx, src in enumerate(cils):
+            dst = os.path.join(tmpd, f"{idx:02d}_{os.path.basename(src)}")
+            with open(src, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            filtered = [ln for ln in lines if not any(r.match(ln) for r in cap_res)]
+            with open(dst, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(filtered) + "\n")
+            tmp_cils.append(dst)
+        return _run_secilc(secilc, tmp_cils, verbose=False)
+
+
 def compile_with_secilc(work, cils):
     secilc = shutil.which("secilc")
     if not secilc:
@@ -345,6 +372,15 @@ def compile_with_secilc(work, cils):
         return 0
 
     combined = (out or "") + "\n" + (err or "")
+    if INVALID_POLICYCAP_RE.search(combined):
+        retry = _compile_with_policycap_fallback(secilc, cils, combined)
+        if retry is not None:
+            rc, out, err, sz = retry
+            if rc == 0:
+                log(f"[SELINUX] secilc offline compile PASSED with host-policycap compat! (sepolicy size: {sz} bytes)")
+                return 0
+            combined = (out or "") + "\n" + (err or "")
+
     if "genfscon" in combined.lower() or "fsuse" in combined.lower():
         log("[SELINUX] genfscon/fsuse conflict detected under secilc -m; deduplicating conflicting rules and retrying...")
         g_rem, f_rem = deduplicate_genfscon_and_fsuse(work, cils)
@@ -353,6 +389,12 @@ def compile_with_secilc(work, cils):
             if rc == 0:
                 log(f"[SELINUX] secilc offline compile PASSED after genfscon/fsuse dedup! (sepolicy size: {sz} bytes)")
                 return 0
+            combined = (out or "") + "\n" + (err or "")
+            if INVALID_POLICYCAP_RE.search(combined):
+                retry = _compile_with_policycap_fallback(secilc, cils, combined)
+                if retry is not None and retry[0] == 0:
+                    log(f"[SELINUX] secilc offline compile PASSED after genfscon dedup + host-policycap compat! (sepolicy size: {retry[3]} bytes)")
+                    return 0
 
     # Re-run with -v on final failure so exact offending rules/lines are printed
     _, v_out, v_err, _ = _run_secilc(secilc, cils, verbose=True)
