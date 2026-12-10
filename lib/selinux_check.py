@@ -3,14 +3,15 @@
 
 Runs before repacking images:
 1. Collects split SELinux CIL files across system/system_ext/product/vendor/odm
-   matching vendor/etc/selinux/plat_sepolicy_vers.txt and extracts all declared
-   types/typealiases.
-2. Reconciles all 5 *_property_contexts files:
-   - Removes duplicate (property, match_kind) entries within a file or across
-     partitions (retaining vendor/odm hardware routes over donor entries).
-   - Removes entries referencing SELinux types absent from the combined CILs.
-3. Compiles the combined CIL policy with `secilc` (if available) to catch
-   second_stage_init bootloops at build time instead of on-device.
+   matching vendor/etc/selinux/plat_sepolicy_vers.txt.
+2. Deduplicates conflicting `(typeattribute <name>)` declarations across split
+   CIL files (e.g. `system_and_vendor_property_type` declared in both
+   plat_sepolicy.cil and vendor_sepolicy.cil, which causes secilc/init to
+   bootloop at the OnePlus logo before bootanimation/ADB).
+3. Reconciles all 5 *_property_contexts files (removes duplicates and unknown
+   SELinux types, retaining vendor/odm hardware routes over donor entries).
+4. Compiles the combined CIL policy with `secilc` to verify zero AST/compile
+   errors before repacking and uploading images.
 """
 
 import glob
@@ -31,6 +32,8 @@ PROP_CTX_FILES = (
 )
 
 TYPE_DECL_RE = re.compile(r"\(\s*(?:type|typealias)\s+([A-Za-z0-9_.-]+)\s*\)")
+TYPEATTR_DECL_LINE_RE = re.compile(r"^\s*\(\s*typeattribute\s+([A-Za-z0-9_.-]+)\s*\)\s*$")
+GENFS_VER_RE = re.compile(r"plat_sepolicy_genfs_(\d+)\.cil$")
 
 
 def log(msg):
@@ -45,6 +48,7 @@ def collect_cil_files(work):
             vers = f.read().strip()
     log(f"[SELINUX] vendor plat_sepolicy_vers = {vers or '<missing>'}")
 
+    # Order matters: platform first, then mappings, then system_ext/product/vendor/odm.
     candidates = [
         "system/system/etc/selinux/plat_sepolicy.cil",
         "system_ext/etc/selinux/system_ext_sepolicy.cil",
@@ -69,8 +73,12 @@ def collect_cil_files(work):
         if os.path.isfile(full):
             cils.append(full)
 
-    # Also include any versioned plat_sepolicy_genfs_*.cil if present
+    # Match Android LoadSplitPolicy: only include plat_sepolicy_genfs_<v>.cil where v <= vendor vers
+    vers_int = int(vers) if vers.isdigit() else None
     for extra in sorted(glob.glob(os.path.join(work, "system/system/etc/selinux/plat_sepolicy_genfs_*.cil"))):
+        m = GENFS_VER_RE.search(os.path.basename(extra))
+        if m and vers_int is not None and int(m.group(1)) > vers_int:
+            continue
         if extra not in cils:
             cils.append(extra)
 
@@ -85,6 +93,44 @@ def collect_cil_files(work):
     for c in cils:
         log("  - " + os.path.relpath(c, work))
     return vers, cils
+
+
+def deduplicate_typeattributes(work, cils):
+    """Remove duplicate `(typeattribute X)` declarations across split CIL files.
+
+    Keeps the first declaration (starting from plat_sepolicy.cil) and comments out
+    later re-declarations while preserving all `(typeattributeset ...)` and rules.
+    """
+    seen = {}  # attr_name -> rel_path
+    removed = 0
+    for path in cils:
+        rel = os.path.relpath(path, work)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+
+        new_lines = []
+        changed = False
+        for idx, line in enumerate(lines, 1):
+            m = TYPEATTR_DECL_LINE_RE.match(line)
+            if m:
+                attr = m.group(1)
+                if attr in seen:
+                    log(
+                        f"[SELINUX] REMOVED duplicate typeattribute '{attr}' in {rel}:{idx} "
+                        f"(already declared in {seen[attr]})"
+                    )
+                    removed += 1
+                    changed = True
+                    continue
+                seen[attr] = f"{rel}:{idx}"
+            new_lines.append(line)
+
+        if changed:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(new_lines) + "\n")
+
+    log(f"[SELINUX] typeattribute deduplication complete: {removed} duplicate declarations removed")
+    return removed
 
 
 def extract_known_types(cils):
@@ -199,6 +245,7 @@ def main(argv):
         return 2
     work = argv[0]
     _, cils = collect_cil_files(work)
+    deduplicate_typeattributes(work, cils)
     known_types = extract_known_types(cils)
     reconcile_property_contexts(work, known_types)
     return compile_with_secilc(cils)
